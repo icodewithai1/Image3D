@@ -1,40 +1,46 @@
 ---
 name: image3d
-description: Generates precision all-quad 3D models with matched PBR textures and micro-details from an uploaded reference image. Analyzes image pixels, builds clean 100% quad topology in Blender, renders matched camera and orthographic views, compares pixel-by-pixel against the source image, and iteratively fixes geometry, UVs, lighting, and textures until accuracy thresholds pass. Use whenever a user uploads or references an image and asks for a 3D model, quad mesh, or textured 3D asset recreated from it.
+description: Generates precision smooth 3D models with matched PBR textures and micro-details from an uploaded reference image using a Voxel-First -> 3D Gaussian Density Smoothing -> Surface Nets pipeline. Analyzes image pixels, sculpts a 3D voxel volume from silhouette/depth/primitives, extracts a smooth cube-free manifold mesh, maps pixel-aligned PBR textures in Blender, renders matched views, and iteratively compares against the source image until accuracy passes. Use whenever a user uploads or references an image and asks for a 3D model or textured 3D asset recreated from it.
 license: MIT
 compatibility: Requires Python 3.10+ (opencv-python, numpy, pillow) and Blender 3.6+ or 4.x CLI (blender) with shell execution.
 allowed-tools: Bash Read Write Edit Glob
 metadata:
   display_name: "Image3D"
-  version: "1.0.0"
+  version: "3.0.0"
 ---
 
-# Image3D — Pixel-Accurate All-Quad Image-to-3D Skill
+# Image3D — Voxel-First Smooth Image-to-3D Skill
 
-Follow this closed-loop engineering pipeline whenever the user supplies a reference image (`<INPUT_IMAGE>`) to recreate as a 3D model. Do **not** guess proportions, skip pixel analysis, leave non-quad faces, or skip visual render verification. Every vertex coordinate, bevel width, color value, and surface detail must be derived from pixel measurements and verified against rendered output.
+Follow this closed-loop engineering pipeline whenever the user supplies a reference image (`<INPUT_IMAGE>`) to recreate as a 3D model.
+
+**How the Voxel-First Smooth Pipeline Works:**
+1. Build the 3D volume in **voxel space** (`scripts/voxel_builder.py`) using pixel-derived silhouette/depth relief + 3D sculpting primitives (`add_sphere`, `add_cylinder`, `add_box`, `add_capsule`, `add_cone`, `add_torus`, `carve_*`, `mirror_x`, `intersect_mask`).
+2. Blur the voxel occupancy grid with a **3D Gaussian density filter** (`blur_sigma=0.8..1.6`), repair any diagonal pinches, and extract the smooth sub-voxel surface using **Surface Nets + Taubin polish** so **zero cubes or staircase ridges remain**.
+3. Load the resulting smooth manifold mesh (`voxel_mesh.npz`) into Blender, apply smooth shading, bind pixel-aligned PBR maps (`albedo`, `normal`, `roughness`, `metallic`, `ao`), render matched + orthographic views, and iterate via `compare_render.py` until accuracy thresholds pass.
 
 ---
 
 ## Core Non-Negotiable Constraints
 
-1. **100% Quad Topology Only**: Every polygon in the final mesh must have exactly 4 vertices (`tris == 0`, `ngons == 0`). Use grid-based primitives, extruded quad profiles, edge loops, even-segment bevels, and `bmesh` quad-grid caps. Never leave triangle fans, pole triangles, or n-gon caps.
-2. **Pixel-Derived Geometry**: Proportions, aspect ratios, symmetry axes, bevel radii, curvature profiles, and surface reliefs must come from `analyze_image.py` measurements—not guesswork.
-3. **Full PBR Texture Fidelity**: Always generate and assign matched texture maps (`albedo.png`, `normal.png`, `roughness.png`, `metallic.png`, `ao.png`) with clean, non-overlapping quad UV islands.
-4. **Iterative Self-Correction Loop**: You must render the model from the matched camera angle, run `compare_render.py`, visually inspect `diff_silhouette.png`, `diff_heatmap.png`, and `ortho_*.png`, and patch `build_model.py` until all pass thresholds are met.
+1. **Clean Manifold Topology**: Zero non-manifold edges (`non_manifold_edges == 0`), zero n-gons (`ngons == 0`), zero loose vertices (`loose_verts == 0`). Triangles and/or quads are both welcome—Surface Nets outputs clean watertight triangles with smooth sub-voxel vertex placement.
+2. **Zero Visible Cubes**: Always tune `blur_sigma` (`0.8`–`1.0` for crisp hard-surface bevels, `1.1`–`1.6` for silky organic shapes) and `polish_iters` (`6`–`12`) so voxel stepping is completely gone.
+3. **Full PBR Texture Fidelity**: Generate and assign `albedo.png`, `normal.png`, `roughness.png`, `metallic.png`, and `ao.png` with pixel-aligned UVs.
+4. **Iterative Self-Correction Loop**: Render from the matched camera + 4 orthographic views, run `compare_render.py`, inspect `diff_silhouette.png`, `diff_heatmap.png`, and `ortho_*.png`, and refine voxels/materials/lighting until every threshold passes.
 
 ---
 
 ## Phase 0: Workspace & Tool Bootstrap
 
-Create a workspace for the asset (e.g., `./image3d_work/<asset_name>/`):
-- `scripts/` — runnable pipeline tools
-- `analysis/` — pixel analysis JSON and diagnostic maps
-- `textures/` — extracted and refined PBR texture maps
-- `build_model.py` — your parametric Blender (`bpy`) generator script
-- `renders/` — matched camera render, mask, ortho views, and diff heatmaps
+Create a workspace `./image3d_work/<asset_name>/`:
+- `scripts/` — pipeline scripts
+- `analysis/` — pixel analysis JSON & diagnostic maps
+- `textures/` — PBR texture maps
+- `sculpt_voxels.py` — your parametric voxel sculpting script
+- `build_model.py` — your Blender scene/material/camera script
+- `renders/` — matched render, mask, ortho views, and diff heatmaps
 - `export/` — final `.glb`, `.blend`, `.obj`+`.mtl`
 
-Before Phase 1, check if `scripts/analyze_image.py`, `scripts/extract_textures.py`, `scripts/audit_and_render.py`, and `scripts/compare_render.py` already exist in the skill directory or workspace. If they do not exist on disk yet, write them verbatim from the **Embedded Tool Scripts** section at the bottom of this file into `./image3d_work/<asset_name>/scripts/` using your file-writing tool.
+Before Phase 1, check if `scripts/analyze_image.py`, `scripts/extract_textures.py`, `scripts/voxel_builder.py`, `scripts/audit_and_render.py`, and `scripts/compare_render.py` exist on disk. If not, write all 5 verbatim from the **Embedded Tool Scripts** section at the bottom of this file into `./image3d_work/<asset_name>/scripts/`.
 
 Verify dependencies once:
 ```bash
@@ -46,7 +52,7 @@ blender --version
 
 ## Phase 1: Deep Pixel Analysis
 
-Run the pixel analyzer on the uploaded image:
+Run the pixel analyzer on the reference image:
 
 ```bash
 python3 ./image3d_work/<asset_name>/scripts/analyze_image.py \
@@ -54,26 +60,19 @@ python3 ./image3d_work/<asset_name>/scripts/analyze_image.py \
   --out "./image3d_work/<asset_name>/analysis"
 ```
 
-Read `./image3d_work/<asset_name>/analysis/analysis.json` and visually inspect:
-- `analysis/diagnostic_overlay.png` (bounding box, approximated contour, 3x3 diagnostic grid)
-- `analysis/mask.png` (foreground alpha silhouette)
-- `analysis/edges.png` (structural Canny edges)
-- `analysis/height_map.png` (shading/distance-derived relief cue)
-
-Extract these concrete parameters:
-- **Object aspect ratio & bounding box** (`object_aspect_ratio`, `object_bbox_px`)
-- **Symmetry** (`horizontal_symmetry_iou`)
-- **Normalized silhouette contour** (`normalized_contour_points`, scaled `[0..1]` in width/height)
-- **Structural lines** (`hough_lines_normalized`) to locate crisp seams, rims, bevels, and hard edges
-- **Dominant palette & 3x3 regional colors** (`palette`, `grid_3x3_colors`)
-- **Key light direction cue** (`estimated_light_direction`)
-- **Camera projection cue**: judge from edge convergence in `edges.png` whether the reference is near-orthographic (`ORTHO` or `85mm`–`135mm`) or wide perspective (`28mm`–`50mm`).
+Read `analysis/analysis.json` and visually inspect `analysis/diagnostic_overlay.png`, `analysis/mask.png`, `analysis/edges.png`, and `analysis/height_map.png`. Decide:
+- **Base Voxel Mode**:
+  - `"revolve"`: radially symmetric objects (cups, vases, bottles, lamps, cans, chess pieces, wheels).
+  - `"ellipsoid"`: organic/rounded objects, characters, creatures, pillows, handles, shoes, helmets.
+  - `"extrude_bevel"`: flat-faced mechanical/hard-surface objects, phones, badges, signs, slabs.
+- **3D Sculpting Additions / Carvings**: inspect `edges.png` and `height_map.png` for handles, hollow openings, legs, arms, recessed screens, bezels, rims, or protruding parts that need `add_*` / `carve_*` calls on top of the base voxel shape.
+- **Material Zones (`mat_id`)**: assign `mat_id=0` (primary), `mat_id=1` (metal/trim), `mat_id=2` (glossy/glass/screen), etc., so parts get accurate roughness and metallic behavior.
 
 ---
 
 ## Phase 2: PBR Texture & Micro-Detail Extraction
 
-Generate initial pixel-derived PBR maps from the foreground region:
+Generate initial pixel-derived PBR maps:
 
 ```bash
 python3 ./image3d_work/<asset_name>/scripts/extract_textures.py \
@@ -82,49 +81,265 @@ python3 ./image3d_work/<asset_name>/scripts/extract_textures.py \
   --out "./image3d_work/<asset_name>/textures"
 ```
 
-Outputs created:
-- `albedo.png` — highlight-suppressed, shadow-flattened base color map (background border inpainted to prevent UV edge fringes)
-- `normal.png` — multi-scale Sobel tangent-space normal map (`+Y` OpenGL convention) capturing surface grain, scratches, seams, and embossing
-- `roughness.png` — specular/micro-variance roughness map
-- `metallic.png` — heuristic metallic mask (refine per sub-object material in Blender as needed)
-- `ao.png` — local crevice ambient occlusion map
-
-**Multi-angle texture continuity rule:** Do not leave back or side faces untextured or smeared. Use camera-aligned / projected UVs on visible front panels where photographic detail lives, and cleanly unwrapped procedural/seamless matching PBR shader regions (or baked UV atlases) on side/back faces.
+Outputs: `albedo.png`, `normal.png`, `roughness.png`, `metallic.png`, `ao.png`.
 
 ---
 
-## Phase 3: Parametric All-Quad 3D Construction (`build_model.py`)
+## Phase 3: Voxel Sculpting & Smooth Surface Nets (`sculpt_voxels.py`)
 
-Write `./image3d_work/<asset_name>/build_model.py` so it runs cleanly inside `blender --background`. Put all tunable geometric dimensions, loop counts, bevel widths, depth profiles, material tweaks, and camera focal length/distance as named constants at the top of the script so later fix iterations are fast and surgical.
+Write `./image3d_work/<asset_name>/sculpt_voxels.py` importing `VoxelGrid` from `./scripts/voxel_builder.py`.
 
-### Strict Quad-Modeling Rules
+### Example `sculpt_voxels.py` Pattern
 
-1. **Zero Triangles / Zero N-Gons**:
-   - Build meshes with `bmesh` grid extrusions, quad-strip profiles, `bmesh.ops.spin` (with quad-grid end caps—never triangle fans), `Subdivision Surface` modifiers, or `bpy.ops.mesh.fill_grid()` on circular loops (always use an **even** vertex count like `16`, `24`, `32`, `48`, `64` on rings/cylinders so `fill_grid` produces 100% quads).
-   - Never use `fill()` (which makes n-gons) or `poke()` (which makes triangles).
-   - When beveling with `bmesh.ops.bevel` or a Bevel modifier, use `segments=2` (or `4`, `6`) and `clamp_overlap=True`, and verify no triangles or n-gons are created at corners.
-2. **Real Geometry vs. Normal Map**:
-   - Features larger than ~2% of object width (handles, buttons, bezels, rims, collars, vents, grooves, recessed screens, limbs) -> **model as real quad geometry with support loops**.
-   - Fine grain, micro-scratches, stitching, surface texture, small decals -> **UV-mapped PBR albedo + normal + roughness + AO**.
-3. **3D Depth & Side/Back Completeness**:
-   - Never build a flat 2D card. Infer realistic `Y`-axis thickness, curvature, and back-side profiles from `height_map.png`, shading gradients, and physical structure.
-4. **Blender 3.x / 4.x Safe Material Helper**:
-   - When wiring `Principled BSDF` in `build_model.py`:
-     - Set `Roughness` / `Metallic` by name; for `Specular`, check `"Specular IOR Level"` (Blender 4.x) falling back to `"Specular"` (Blender 3.x).
-     - Set image colorspace to `"Non-Color"` on `normal.png`, `roughness.png`, `metallic.png`, and `ao.png`, and `"sRGB"` on `albedo.png`.
-     - Multiply `albedo.png` by `ao.png` (`Mix` / `Multiply` node) before feeding `Base Color`.
-5. **Matched Camera & Lighting**:
-   - Name the primary matched camera **`Image3D_Cam`**.
-   - Place the object centered at `(0, 0, 0)` with height normalized (e.g., `H = 2.0` Blender units, `W = 2.0 * object_aspect_ratio`) facing `-Y` (so camera looks along `+Y` toward the object).
-   - Match focal length and distance so the object fills the exact same bounding box fraction `(bx, by, bw, bh)` in `Image3D_Cam` as in `<INPUT_IMAGE>`.
-   - Add a key area/sun light matching `estimated_light_direction` plus soft fill and rim lights so shading matches the photo without crushing shadows.
+```python
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent / "scripts"))
+from voxel_builder import VoxelGrid
+
+WORK = Path(__file__).parent
+
+# 1. Initialize base 3D voxel volume from image mask + height relief
+#    mode: "ellipsoid" | "revolve" | "extrude_bevel"
+vg = VoxelGrid.from_image_relief(
+    mask_path=WORK / "analysis/mask.png",
+    height_path=WORK / "analysis/height_map.png",
+    res=104,                 # 80..136 (higher = sharper details)
+    depth_scale=0.55,        # front-to-back depth relative to max(width, height)
+    mode="ellipsoid",
+)
+
+# 2. Sculpt/refine 3D features in normalized [-1..1] object space
+#    X: [-1 left .. +1 right], Y: [-1 front .. +1 back], Z: [-1 bottom .. +1 top]
+# Examples:
+# vg.add_cylinder(center=(0.0, 0.0, 0.2), radius_2d=(0.72, 0.72), span=(-0.5, 1.05), axis="z", carve=True)
+# vg.add_torus(center=(0.75, 0.0, 0.0), major_r=0.35, minor_r=0.10, axis="y", mat_id=1)
+# vg.add_sphere(center=(0.0, -0.35, 0.4), radius_xyz=(0.2, 0.2, 0.2), mat_id=1)
+# vg.add_box(center=(0.0, 0.0, -0.8), size_xyz=(1.4, 0.8, 0.2), mat_id=0)
+# vg.intersect_mask(WORK / "analysis/mask.png")  # optional: clamp front silhouette strictly to mask
+# vg.mirror_x()                                   # optional if horizontal_symmetry_iou >= 0.90
+
+# 3. Gaussian-blur voxel density + Surface Nets + Taubin polish (zero cubes!)
+vg.save_smooth_surface_npz(
+    out_path=WORK / "voxel_mesh.npz",
+    blur_sigma=1.15,         # 0.8..1.0 crisp hard-surface, 1.1..1.6 smooth organic
+    polish_iters=8,          # light Taubin polish after Surface Nets
+)
+```
+
+Run it:
+```bash
+python3 ./image3d_work/<asset_name>/sculpt_voxels.py
+```
 
 ---
 
-## Phase 4: Audit, Render & Pixel-Compare Loop
+## Phase 4: Blender Assembly (`build_model.py`)
 
-Run the topology auditor and multi-view renderer in Blender:
+Write `./image3d_work/<asset_name>/build_model.py` using this deterministic template:
 
+```python
+import json
+import math
+from pathlib import Path
+import numpy as np
+import bpy
+from mathutils import Vector
+
+WORK = Path(__file__).parent
+ANALYSIS = json.loads((WORK / "analysis/analysis.json").read_text(encoding="utf-8"))
+DATA = np.load(WORK / "voxel_mesh.npz")
+
+# Tunable parameters
+CORRECTIVE_SMOOTH_ITERS = 2  # 0..4 subtle extra smoothing in Blender
+CAM_TYPE = "PERSP"           # "PERSP" or "ORTHO"
+LENS_MM = 65.0               # 35-50mm wide, 65-85mm natural product, or CAM_TYPE="ORTHO"
+DEPTH_FRAME_COMP = 1.00      # Tune 0.95..1.05 if silhouette slightly too small/large
+KEY_POWER = 3.5
+FILL_POWER = 1.4
+MAT_OVERRIDES = {
+    0: {"roughness_mult": 1.0, "metallic_add": 0.0, "tint": (1.0, 1.0, 1.0)},
+}
+
+
+def load_tex(path: Path, colorspace: str):
+    img = bpy.data.images.load(str(path), check_existing=True)
+    img.colorspace_settings.name = colorspace
+    return img
+
+
+def make_pbr_material(mat_id: int):
+    mat = bpy.data.materials.new(name=f"Image3D_Mat_{mat_id}")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    spec_in = bsdf.inputs.get("Specular IOR Level") or bsdf.inputs.get("Specular")
+    if spec_in:
+        spec_in.default_value = 0.5
+
+    uv_node = nt.nodes.new("ShaderNodeTexCoord")
+
+    tex_alb = nt.nodes.new("ShaderNodeTexImage")
+    tex_alb.image = load_tex(WORK / "textures/albedo.png", "sRGB")
+    nt.links.new(uv_node.outputs["UV"], tex_alb.inputs["Vector"])
+
+    tex_ao = nt.nodes.new("ShaderNodeTexImage")
+    tex_ao.image = load_tex(WORK / "textures/ao.png", "Non-Color")
+    nt.links.new(uv_node.outputs["UV"], tex_ao.inputs["Vector"])
+
+    ov = MAT_OVERRIDES.get(mat_id, MAT_OVERRIDES[0])
+    mix_ao = nt.nodes.new("ShaderNodeMix")
+    mix_ao.data_type = "RGBA"
+    mix_ao.blend_type = "MULTIPLY"
+    mix_ao.inputs["Factor"].default_value = 0.75
+    nt.links.new(tex_alb.outputs["Color"], mix_ao.inputs[6])
+    nt.links.new(tex_ao.outputs["Color"], mix_ao.inputs[7])
+
+    mix_tint = nt.nodes.new("ShaderNodeMix")
+    mix_tint.data_type = "RGBA"
+    mix_tint.blend_type = "MULTIPLY"
+    mix_tint.inputs["Factor"].default_value = 1.0
+    mix_tint.inputs[7].default_value = (*ov["tint"], 1.0)
+    nt.links.new(mix_ao.outputs[2], mix_tint.inputs[6])
+    nt.links.new(mix_tint.outputs[2], bsdf.inputs["Base Color"])
+
+    tex_rough = nt.nodes.new("ShaderNodeTexImage")
+    tex_rough.image = load_tex(WORK / "textures/roughness.png", "Non-Color")
+    nt.links.new(uv_node.outputs["UV"], tex_rough.inputs["Vector"])
+    rough_math = nt.nodes.new("ShaderNodeMath")
+    rough_math.operation = "MULTIPLY"
+    rough_math.use_clamp = True
+    rough_math.inputs[1].default_value = ov["roughness_mult"]
+    nt.links.new(tex_rough.outputs["Color"], rough_math.inputs[0])
+    nt.links.new(rough_math.outputs["Value"], bsdf.inputs["Roughness"])
+
+    tex_met = nt.nodes.new("ShaderNodeTexImage")
+    tex_met.image = load_tex(WORK / "textures/metallic.png", "Non-Color")
+    nt.links.new(uv_node.outputs["UV"], tex_met.inputs["Vector"])
+    met_math = nt.nodes.new("ShaderNodeMath")
+    met_math.operation = "ADD"
+    met_math.use_clamp = True
+    met_math.inputs[1].default_value = ov["metallic_add"]
+    nt.links.new(tex_met.outputs["Color"], met_math.inputs[0])
+    nt.links.new(met_math.outputs["Value"], bsdf.inputs["Metallic"])
+
+    tex_norm = nt.nodes.new("ShaderNodeTexImage")
+    tex_norm.image = load_tex(WORK / "textures/normal.png", "Non-Color")
+    nt.links.new(uv_node.outputs["UV"], tex_norm.inputs["Vector"])
+    norm_map = nt.nodes.new("ShaderNodeNormalMap")
+    norm_map.inputs["Strength"].default_value = 0.85
+    nt.links.new(tex_norm.outputs["Color"], norm_map.inputs["Color"])
+    nt.links.new(norm_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+    return mat
+
+
+def build():
+    verts = DATA["verts"].tolist()
+    faces = DATA["faces"].tolist()
+    uvs = DATA["uvs"]
+    mat_ids = DATA["mat_ids"].tolist()
+
+    mesh = bpy.data.meshes.new("Image3D_Mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    unique_mats = sorted(set(mat_ids))
+    mat_slot_map = {}
+    for idx, mid in enumerate(unique_mats):
+        mesh.materials.append(make_pbr_material(mid))
+        mat_slot_map[mid] = idx
+    for f, mid in zip(mesh.polygons, mat_ids):
+        f.material_index = mat_slot_map[mid]
+        f.use_smooth = True
+
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    for poly in mesh.polygons:
+        for loop_idx in poly.loop_indices:
+            v_idx = mesh.loops[loop_idx].vertex_index
+            uv_layer.data[loop_idx].uv = (float(uvs[v_idx, 0]), float(uvs[v_idx, 1]))
+
+    obj = bpy.data.objects.new("Image3D_Model", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+
+    if CORRECTIVE_SMOOTH_ITERS > 0:
+        cs = obj.modifiers.new(name="PolishSmooth", type="CORRECTIVE_SMOOTH")
+        cs.factor = 0.5
+        cs.iterations = CORRECTIVE_SMOOTH_ITERS
+        cs.use_only_smooth = True
+
+    scene = bpy.context.scene
+    img_w = ANALYSIS["image_size"]["width"]
+    img_h = ANALYSIS["image_size"]["height"]
+    bf = ANALYSIS["object_bbox_normalized_frame"]
+    h_ratio = max(bf["height_ratio"], 0.05)
+    x_center = bf["x_center"]
+    y_center = bf["y_center"]
+
+    cam_data = bpy.data.cameras.new("Image3D_Cam")
+    cam_data.sensor_fit = "VERTICAL"
+    cam_data.sensor_height = 24.0
+    cam_data.type = CAM_TYPE
+    cam_obj = bpy.data.objects.new("Image3D_Cam", cam_data)
+    scene.collection.objects.link(cam_obj)
+    scene.camera = cam_obj
+
+    h_obj = 2.0
+    vis_h = (h_obj / h_ratio) * DEPTH_FRAME_COMP
+    vis_w = vis_h * (img_w / max(img_h, 1))
+    shift_x = (0.5 - x_center) * vis_w
+    shift_z = (y_center - 0.5) * vis_h
+
+    if CAM_TYPE == "ORTHO":
+        cam_data.ortho_scale = vis_h
+        cam_obj.location = Vector((shift_x, -6.0, shift_z))
+    else:
+        cam_data.lens = LENS_MM
+        dist = (LENS_MM / cam_data.sensor_height) * vis_h
+        cam_obj.location = Vector((shift_x, -dist, shift_z))
+    cam_obj.rotation_euler = (math.radians(90), 0.0, 0.0)
+
+    ld = ANALYSIS["estimated_light_direction"]
+    kx = ld["x_right"] * 4.5
+    kz = max(1.0, ld["y_up"] * 4.5 + 2.5)
+
+    def add_light(name, ltype, loc, energy, size=3.0):
+        ldata = bpy.data.lights.new(name=name, type=ltype)
+        ldata.energy = energy
+        if ltype == "AREA":
+            ldata.size = size
+        lobj = bpy.data.objects.new(name, ldata)
+        lobj.location = Vector(loc)
+        direction = Vector((0, 0, 0)) - lobj.location
+        lobj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        scene.collection.objects.link(lobj)
+
+    add_light("KeyLight", "AREA", (kx, -4.5, kz), KEY_POWER * 100.0, size=4.0)
+    add_light("FillLight", "AREA", (-kx * 0.8 - 2.0, -4.0, -0.5), FILL_POWER * 75.0, size=5.0)
+    add_light("RimLight", "AREA", (0.0, 4.5, 3.0), 120.0, size=4.5)
+
+    world = bpy.data.worlds.new("Image3D_World")
+    scene.world = world
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs["Color"].default_value = (0.45, 0.45, 0.45, 1.0)
+        bg.inputs["Strength"].default_value = 0.6
+
+
+build()
+```
+
+---
+
+## Phase 5: Audit, Render & Self-Correction Loop
+
+1. **Audit Topology & Render Views**:
 ```bash
 blender --background --python ./image3d_work/<asset_name>/scripts/audit_and_render.py -- \
   --script "./image3d_work/<asset_name>/build_model.py" \
@@ -132,11 +347,7 @@ blender --background --python ./image3d_work/<asset_name>/scripts/audit_and_rend
   --width <IMG_W> --height <IMG_H>
 ```
 
-Check `renders/audit.json` immediately:
-- If `tris > 0` or `ngons > 0` or `non_manifold_edges > 0` or `uv_missing_objects` is non-empty -> **fix topology/UVs first** before judging visuals.
-
-Next, run the pixel comparison engine:
-
+2. **Compare Against Reference Image**:
 ```bash
 python3 ./image3d_work/<asset_name>/scripts/compare_render.py \
   --ref "<INPUT_IMAGE>" \
@@ -146,38 +357,23 @@ python3 ./image3d_work/<asset_name>/scripts/compare_render.py \
   --out "./image3d_work/<asset_name>/renders"
 ```
 
-Read `renders/compare_report.json` AND visually inspect:
-- `renders/render_preview.png` vs `<INPUT_IMAGE>`
-- `renders/diff_silhouette.png` (**Green** = match, **Red** = missing 3D geometry where reference exists, **Blue** = extra 3D geometry protruding outside reference)
-- `renders/diff_heatmap.png` (bright hotspots = color, shading, edge, or surface detail error)
-- `renders/ortho_front.png`, `ortho_right.png`, `ortho_top.png`, `ortho_back.png` (to verify 3D thickness and clean back/side surfaces)
+3. **Inspect & Fix**:
+Read `renders/audit.json` and `renders/compare_report.json`. Visually inspect `renders/render_preview.png`, `diff_silhouette.png`, `diff_heatmap.png`, and `ortho_right.png` / `ortho_top.png` / `ortho_back.png`:
+- **Red in `diff_silhouette.png` (missing 3D geometry)**: Add voxels (`add_box`, `add_sphere`, `add_cylinder`, `add_torus`), widen `depth_scale`, or decrease `DEPTH_FRAME_COMP` if globally undersized.
+- **Blue in `diff_silhouette.png` (extra protruding 3D geometry)**: Carve voxels (`carve=True`), call `vg.intersect_mask(...)`, or increase `DEPTH_FRAME_COMP` slightly.
+- **Any residual stepping or lumpiness**: Increase `blur_sigma` (`1.15 -> 1.45`) or `polish_iters` (`8 -> 16`) in `sculpt_voxels.py`, or increase `res` (`96 -> 128`) for finer voxel detail.
+- **`lightness_bias_L` off or `mean_delta_e > 6.0`**: Adjust `KEY_POWER`, `FILL_POWER`, `MAT_OVERRIDES[id]["tint"]`, or `roughness_mult`.
+- **Flat or strange side/back in `ortho_right.png` / `ortho_top.png`**: Switch `mode="revolve"` (for symmetric radial objects) or sculpt real 3D depth with `add_cylinder` / `add_sphere` / `carve=True` in `sculpt_voxels.py`.
 
-### Diagnosis & Fix Decision Table
-
-| Diagnostic Signal | Root Cause | Concrete Fix in `build_model.py` / Textures |
-|---|---|---|
-| `silhouette_iou < 0.95` or Red/Blue regions in `diff_silhouette.png` | Contour curve, sub-part placement, camera FOV, or scale mismatch | Update vertex coordinates / profile loops in the flagged `grid_diagnostics` cells (`top_left`..`bottom_right`), tune camera distance/focal length, or rescale sub-parts |
-| `boundary_error_px > 4.0` | Bevel radius, corner roundness, or silhouette resolution too coarse | Refine bevel width, increase quad loop resolution along curves, tighten support loops |
-| `mean_delta_e > 6.0` or large `lightness_bias_L` | Albedo color/brightness off, wrong roughness/metallic, or light direction mismatch | Adjust material RGB/HSV tint or `lightness_bias_L` compensation, tune key light strength/angle, adjust roughness/metallic |
-| `ssim < 0.88` despite high `silhouette_iou` | Missing interior seams/grooves/parts or soft/misaligned UVs | Add quad-modeled recessed/raised details, increase normal map strength, tighten camera-projected UV alignment |
-| Ortho views look flat or broken on back/side | Insufficient `Y`-depth or unmodeled back profile | Add depth taper, back bevels, extruded thickness, or symmetrical volume |
-
-### Stopping Criteria
-
-Iterate (up to 6 targeted refinement rounds) until **all** pass:
-- `is_all_quad == true` (`tris == 0`, `ngons == 0`)
-- `non_manifold_edges == 0` and `loose_verts == 0`
+4. **Stopping Criteria**:
+Iterate until **all** pass (or up to 6 rounds):
+- `non_manifold_edges == 0`, `ngons == 0`, `loose_verts == 0`
 - `uv_missing_objects == []`
 - `silhouette_iou >= 0.95`
 - `ssim >= 0.88`
 - `mean_delta_e <= 6.0`
 
----
-
-## Phase 5: Final Export & Report
-
-Once all checks pass, export production files:
-
+5. **Final Export**:
 ```bash
 blender --background --python ./image3d_work/<asset_name>/scripts/audit_and_render.py -- \
   --script "./image3d_work/<asset_name>/build_model.py" \
@@ -185,17 +381,11 @@ blender --background --python ./image3d_work/<asset_name>/scripts/audit_and_rend
   --export
 ```
 
-Provide the user with:
-1. Exported file paths (`export/model.glb`, `export/model.blend`, `export/model.obj`, `textures/`).
-2. Final topology audit (`quads`, `tris=0`, `ngons=0`, manifold status, UVs verified).
-3. Accuracy progression across iterations (initial -> final Silhouette IoU, Boundary Error, SSIM, Mean Delta-E).
-4. Any inferred 3D depth or back-side geometry choices made beyond the visible camera angle.
-
 ---
 
 ## Embedded Tool Scripts
 
-Write these 4 scripts into `./image3d_work/<asset_name>/scripts/` if they are not already present on disk.
+Write these 5 scripts into `./image3d_work/<asset_name>/scripts/` if not already present.
 
 ### Script 1: `scripts/analyze_image.py`
 
@@ -545,7 +735,415 @@ if __name__ == "__main__":
     main()
 ```
 
-### Script 3: `scripts/audit_and_render.py`
+### Script 3: `scripts/voxel_builder.py`
+
+```python
+#!/usr/bin/env python3
+"""
+Image3D Voxel-First Sculptor & Smooth Surface Nets Mesh Builder
+1. Builds 3D voxels from image mask + height relief (ellipsoid / revolve / extrude_bevel).
+2. Provides 3D sculpting primitives (add/carve boxes, spheres, cylinders, capsules, cones, torus, mirror, intersect_mask).
+3. Blurs the binary voxel grid with a 3D Gaussian density filter so cubes vanish completely.
+4. Repairs diagonal pinches for 100% manifoldness and extracts the smooth sub-voxel surface via Surface Nets + Taubin polish.
+5. Exports voxel_mesh.npz with verts, smooth manifold triangle faces, pixel-aligned UVs, and per-face mat_ids.
+"""
+
+import argparse
+from pathlib import Path
+import cv2
+import numpy as np
+
+
+def fast_gaussian_blur_3d(vol: np.ndarray, sigma: float = 1.15) -> np.ndarray:
+    if sigma <= 0:
+        return vol.astype(np.float32)
+    radius = max(1, int(np.ceil(2.5 * sigma)))
+    x = np.arange(-radius, radius + 1, dtype=np.float32)
+    k = np.exp(-0.5 * (x / sigma) ** 2)
+    k /= k.sum()
+    out = vol.astype(np.float32)
+    for axis in range(3):
+        padded = np.pad(out, [(radius, radius) if i == axis else (0, 0) for i in range(3)], mode="constant")
+        res = np.zeros_like(out)
+        for i, w in enumerate(k):
+            sl = [slice(None)] * 3
+            sl[axis] = slice(i, i + out.shape[axis])
+            res += w * padded[tuple(sl)]
+        out = res
+    return out
+
+
+def fix_field_manifold(field: np.ndarray) -> np.ndarray:
+    f = field.copy()
+    for _ in range(12):
+        changed = False
+        for axis in range(3):
+            fp = np.moveaxis(f, axis, 0)
+            s = fp >= 0
+            a, b, c_, d = s[:, :-1, :-1], s[:, 1:, :-1], s[:, :-1, 1:], s[:, 1:, 1:]
+            p1 = a & d & (~b) & (~c_)
+            p2 = b & c_ & (~a) & (~d)
+            if p1.any():
+                fp[:, 1:, :-1][p1] = 1e-4
+                changed = True
+            if p2.any():
+                fp[:, :-1, :-1][p2] = 1e-4
+                changed = True
+            f = np.moveaxis(fp, 0, axis)
+        if not changed:
+            break
+    return f
+
+
+class VoxelGrid:
+    def __init__(self, shape, bbox_norm=None, image_size=None, aspect_ratio=1.0, pad=4):
+        self.occ = np.zeros(shape, dtype=bool)
+        self.mat = np.zeros(shape, dtype=np.uint8)
+        self.bbox_norm = bbox_norm or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+        self.image_size = image_size or {"width": 1024, "height": 1024}
+        self.aspect_ratio = float(aspect_ratio)
+        self.pad = pad
+
+    @classmethod
+    def from_image_relief(cls, mask_path, height_path=None, res=96, depth_scale=0.55, mode="ellipsoid"):
+        mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+        if mask is None:
+            raise FileNotFoundError(f"Mask not found: {mask_path}")
+        H_img, W_img = mask.shape[:2]
+        ys, xs = np.where(mask > 128)
+        if len(xs) == 0:
+            raise RuntimeError("Empty foreground mask.")
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        bw, bh = x1 - x0 + 1, y1 - y0 + 1
+        aspect = bw / max(bh, 1)
+
+        pad = 4
+        span = max(16, res - 2 * pad)
+        if aspect >= 1.0:
+            nx = span
+            nz = max(8, int(round(span / aspect)))
+        else:
+            nz = span
+            nx = max(8, int(round(span * aspect)))
+        ny = max(12, int(round(max(nx, nz) * depth_scale)))
+        if mode == "revolve":
+            ny = nx
+
+        vg = cls(
+            shape=(nx + 2 * pad, ny + 2 * pad, nz + 2 * pad),
+            bbox_norm={"x": x0 / W_img, "y": y0 / H_img, "w": bw / W_img, "h": bh / H_img},
+            image_size={"width": W_img, "height": H_img},
+            aspect_ratio=aspect,
+            pad=pad,
+        )
+
+        crop_m = cv2.resize(mask[y0:y1 + 1, x0:x1 + 1], (nx, nz), interpolation=cv2.INTER_AREA) > 128
+        if height_path and Path(height_path).exists():
+            h_img = cv2.imread(str(height_path), cv2.IMREAD_GRAYSCALE)
+            crop_h = cv2.resize(h_img[y0:y1 + 1, x0:x1 + 1], (nx, nz), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        else:
+            crop_h = crop_m.astype(np.float32)
+
+        dist = cv2.distanceTransform(crop_m.astype(np.uint8) * 255, cv2.DIST_L2, 5)
+        if dist.max() > 0:
+            dist /= dist.max()
+
+        cy = vg.occ.shape[1] // 2
+        if mode == "revolve":
+            cx = nx / 2.0
+            yy = np.arange(vg.occ.shape[1]) - cy
+            xx = np.arange(vg.occ.shape[0]) - (pad + cx - 0.5)
+            r_grid = np.sqrt(xx[:, None] ** 2 + yy[None, :] ** 2)
+            for iz in range(nz):
+                row = nz - 1 - iz
+                fg_cols = np.where(crop_m[row])[0]
+                if len(fg_cols) > 0:
+                    rad = 0.5 * (fg_cols.max() - fg_cols.min() + 1)
+                    vg.occ[:, :, iz + pad] |= (r_grid <= rad)
+        elif mode == "extrude_bevel":
+            half_t = max(2, int(round(ny * 0.42)))
+            for iz in range(nz):
+                row = nz - 1 - iz
+                cols = crop_m[row]
+                if cols.any():
+                    bevel = np.clip(dist[row] * 4.0, 0.35, 1.0)
+                    for ix in np.where(cols)[0]:
+                        ht = max(1, int(round(half_t * bevel[ix])))
+                        vg.occ[ix + pad, max(1, cy - ht):min(vg.occ.shape[1] - 1, cy + ht + 1), iz + pad] = True
+        else:  # ellipsoid
+            relief = np.sqrt(np.clip(0.75 * dist + 0.25 * crop_h, 0.0, 1.0))
+            half_thick = relief * (ny * 0.46)
+            for iz in range(nz):
+                row = nz - 1 - iz
+                for ix in np.where(crop_m[row])[0]:
+                    ht = max(1, int(round(half_thick[row, ix])))
+                    y_lo = max(1, cy - ht)
+                    y_hi = min(vg.occ.shape[1] - 1, cy + ht + 1)
+                    vg.occ[ix + pad, y_lo:y_hi, iz + pad] = True
+
+        return vg
+
+    def _inner_dims(self):
+        return (
+            self.occ.shape[0] - 2 * self.pad,
+            self.occ.shape[1] - 2 * self.pad,
+            self.occ.shape[2] - 2 * self.pad,
+        )
+
+    def _norm_to_grid(self, x, y, z):
+        sx, sy, sz = self._inner_dims()
+        return (
+            (x * 0.5 + 0.5) * sx + self.pad,
+            (y * 0.5 + 0.5) * sy + self.pad,
+            (z * 0.5 + 0.5) * sz + self.pad,
+        )
+
+    def _apply_mask(self, m, mat_id=0, carve=False):
+        if carve:
+            self.occ[m] = False
+        else:
+            self.occ[m] = True
+            self.mat[m] = mat_id
+
+    def add_box(self, center, size_xyz, mat_id=0, carve=False):
+        cx, cy, cz = self._norm_to_grid(*center)
+        sx, sy, sz = self._inner_dims()
+        hx = max(0.5, size_xyz[0] * 0.25 * sx)
+        hy = max(0.5, size_xyz[1] * 0.25 * sy)
+        hz = max(0.5, size_xyz[2] * 0.25 * sz)
+        x, y, z = np.ogrid[:self.occ.shape[0], :self.occ.shape[1], :self.occ.shape[2]]
+        m = (np.abs(x - cx) <= hx) & (np.abs(y - cy) <= hy) & (np.abs(z - cz) <= hz)
+        self._apply_mask(m, mat_id, carve)
+
+    def add_sphere(self, center, radius_xyz, mat_id=0, carve=False):
+        cx, cy, cz = self._norm_to_grid(*center)
+        sx, sy, sz = self._inner_dims()
+        rx = max(1.0, radius_xyz[0] * 0.5 * sx)
+        ry = max(1.0, radius_xyz[1] * 0.5 * sy)
+        rz = max(1.0, radius_xyz[2] * 0.5 * sz)
+        x, y, z = np.ogrid[:self.occ.shape[0], :self.occ.shape[1], :self.occ.shape[2]]
+        m = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 + ((z - cz) / rz) ** 2 <= 1.0
+        self._apply_mask(m, mat_id, carve)
+
+    def add_cylinder(self, center, radius_2d, span, axis="z", mat_id=0, carve=False):
+        cx, cy, cz = self._norm_to_grid(*center)
+        sx, sy, sz = self._inner_dims()
+        x, y, z = np.ogrid[:self.occ.shape[0], :self.occ.shape[1], :self.occ.shape[2]]
+        lo, hi = (span[0] * 0.5 + 0.5), (span[1] * 0.5 + 0.5)
+        if axis == "z":
+            rx, ry = max(1.0, radius_2d[0] * 0.5 * sx), max(1.0, radius_2d[1] * 0.5 * sy)
+            m = (((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0) & (z >= lo * sz + self.pad) & (z <= hi * sz + self.pad)
+        elif axis == "y":
+            rx, rz = max(1.0, radius_2d[0] * 0.5 * sx), max(1.0, radius_2d[1] * 0.5 * sz)
+            m = (((x - cx) / rx) ** 2 + ((z - cz) / rz) ** 2 <= 1.0) & (y >= lo * sy + self.pad) & (y <= hi * sy + self.pad)
+        else:
+            ry, rz = max(1.0, radius_2d[0] * 0.5 * sy), max(1.0, radius_2d[1] * 0.5 * sz)
+            m = (((y - cy) / ry) ** 2 + ((z - cz) / rz) ** 2 <= 1.0) & (x >= lo * sx + self.pad) & (x <= hi * sx + self.pad)
+        self._apply_mask(m, mat_id, carve)
+
+    def add_torus(self, center, major_r, minor_r, axis="y", mat_id=0, carve=False):
+        cx, cy, cz = self._norm_to_grid(*center)
+        sx, sy, sz = self._inner_dims()
+        s = 0.5 * max(sx, sy, sz)
+        R, r = max(1.0, major_r * s), max(0.8, minor_r * s)
+        x, y, z = np.ogrid[:self.occ.shape[0], :self.occ.shape[1], :self.occ.shape[2]]
+        dx, dy, dz = x - cx, y - cy, z - cz
+        if axis == "z":
+            q = np.sqrt(dx ** 2 + dy ** 2) - R
+            m = (q ** 2 + dz ** 2) <= r ** 2
+        elif axis == "y":
+            q = np.sqrt(dx ** 2 + dz ** 2) - R
+            m = (q ** 2 + dy ** 2) <= r ** 2
+        else:
+            q = np.sqrt(dy ** 2 + dz ** 2) - R
+            m = (q ** 2 + dx ** 2) <= r ** 2
+        self._apply_mask(m, mat_id, carve)
+
+    def add_capsule(self, p1, p2, radius, mat_id=0, carve=False):
+        a = np.array(self._norm_to_grid(*p1), dtype=np.float32)
+        b = np.array(self._norm_to_grid(*p2), dtype=np.float32)
+        sx, sy, sz = self._inner_dims()
+        rad = max(1.0, radius * 0.5 * max(sx, sy, sz))
+        x, y, z = np.meshgrid(
+            np.arange(self.occ.shape[0], dtype=np.float32),
+            np.arange(self.occ.shape[1], dtype=np.float32),
+            np.arange(self.occ.shape[2], dtype=np.float32),
+            indexing="ij",
+        )
+        ab = b - a
+        ab_len2 = max(float(np.dot(ab, ab)), 1e-6)
+        t = np.clip(((x - a[0]) * ab[0] + (y - a[1]) * ab[1] + (z - a[2]) * ab[2]) / ab_len2, 0.0, 1.0)
+        m = ((x - (a[0] + t * ab[0])) ** 2 + (y - (a[1] + t * ab[1])) ** 2 + (z - (a[2] + t * ab[2])) ** 2) <= rad ** 2
+        self._apply_mask(m, mat_id, carve)
+
+    def add_cone(self, base_center, r_bottom, r_top, z_span, mat_id=0, carve=False):
+        cx, cy, _ = self._norm_to_grid(*base_center)
+        sx, sy, sz = self._inner_dims()
+        zlo = (z_span[0] * 0.5 + 0.5) * sz + self.pad
+        zhi = (z_span[1] * 0.5 + 0.5) * sz + self.pad
+        x, y, z = np.ogrid[:self.occ.shape[0], :self.occ.shape[1], :self.occ.shape[2]]
+        t = np.clip((z - zlo) / max(zhi - zlo, 1e-6), 0.0, 1.0)
+        rx = np.maximum(0.5, ((1.0 - t) * r_bottom + t * r_top) * 0.5 * sx)
+        ry = np.maximum(0.5, ((1.0 - t) * r_bottom + t * r_top) * 0.5 * sy)
+        m = (((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0) & (z >= zlo) & (z <= zhi)
+        self._apply_mask(m, mat_id, carve)
+
+    def intersect_mask(self, mask_path):
+        mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+        ys, xs = np.where(mask > 128)
+        x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        sx, _, sz = self._inner_dims()
+        crop_m = cv2.resize(mask[y0:y1 + 1, x0:x1 + 1], (sx, sz), interpolation=cv2.INTER_AREA) > 128
+        sil_xz = np.flipud(crop_m).T
+        sil_3d = np.zeros_like(self.occ)
+        sil_3d[self.pad:self.pad + sx, :, self.pad:self.pad + sz] = sil_xz[:, None, :]
+        self.occ &= sil_3d
+
+    def mirror_x(self):
+        rev = self.occ[::-1, :, :]
+        rev_m = self.mat[::-1, :, :]
+        take = rev & (~self.occ)
+        self.occ |= rev
+        self.mat[take] = rev_m[take]
+
+    def to_smooth_surface_mesh(self, blur_sigma=1.15, polish_iters=8):
+        v_pad = np.pad(self.occ, 4, mode="constant", constant_values=False)
+        m_pad = np.pad(self.mat, 4, mode="constant", constant_values=0)
+
+        # 3D Gaussian density smoothing turns cubic voxels into a smooth continuous surface
+        field = fast_gaussian_blur_3d(v_pad.astype(np.float32), sigma=blur_sigma) - 0.5
+        field = fix_field_manifold(field)
+
+        c000 = field[:-1, :-1, :-1]; c100 = field[1:, :-1, :-1]
+        c010 = field[:-1, 1:, :-1]; c110 = field[1:, 1:, :-1]
+        c001 = field[:-1, :-1, 1:]; c101 = field[1:, :-1, 1:]
+        c011 = field[:-1, 1:, 1:]; c111 = field[1:, 1:, 1:]
+        corners = np.stack([c000, c100, c010, c110, c001, c101, c011, c111], axis=-1)
+        inside = corners >= 0
+        active = np.any(inside, axis=-1) & (~np.all(inside, axis=-1))
+
+        edge_pairs = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+        corner_offsets = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]], dtype=np.float32)
+
+        ax, ay, az = np.where(active)
+        cell_vals = corners[ax, ay, az]
+        pos_sum = np.zeros((len(ax), 3), dtype=np.float32)
+        cnt = np.zeros((len(ax), 1), dtype=np.float32)
+        for a, b in edge_pairs:
+            va, vb = cell_vals[:, a], cell_vals[:, b]
+            cross = (va >= 0) != (vb >= 0)
+            t = np.zeros_like(va)
+            denom = va[cross] - vb[cross]
+            t[cross] = np.where(np.abs(denom) > 1e-8, va[cross] / denom, 0.5)
+            p = corner_offsets[a] + t[:, None] * (corner_offsets[b] - corner_offsets[a])
+            pos_sum[cross] += p[cross]
+            cnt[cross] += 1.0
+
+        verts = np.stack([ax, ay, az], axis=-1).astype(np.float64) + (pos_sum / np.maximum(cnt, 1.0)).astype(np.float64)
+        cell_to_v = np.full(active.shape, -1, dtype=np.int32)
+        cell_to_v[ax, ay, az] = np.arange(len(ax), dtype=np.int32)
+
+        tris, tri_mats = [], []
+
+        def emit_quads(v0, v1, v2, v3, flip, mids):
+            for i in range(len(v0)):
+                q = [v0[i], v3[i], v2[i], v1[i]] if flip[i] else [v0[i], v1[i], v2[i], v3[i]]
+                d02 = np.sum((verts[q[0]] - verts[q[2]]) ** 2)
+                d13 = np.sum((verts[q[1]] - verts[q[3]]) ** 2)
+                if d02 <= d13:
+                    tris.append([q[0], q[1], q[2]])
+                    tris.append([q[0], q[2], q[3]])
+                else:
+                    tris.append([q[1], q[2], q[3]])
+                    tris.append([q[1], q[3], q[0]])
+                tri_mats.append(int(mids[i]))
+                tri_mats.append(int(mids[i]))
+
+        mask_x = (field[:-1, 1:-1, 1:-1] >= 0) != (field[1:, 1:-1, 1:-1] >= 0)
+        ex, ey, ez = np.where(mask_x); ey += 1; ez += 1
+        flip = field[ex, ey, ez] < 0
+        mids = np.where(flip, m_pad[ex + 1, ey, ez], m_pad[ex, ey, ez])
+        emit_quads(cell_to_v[ex, ey - 1, ez - 1], cell_to_v[ex, ey, ez - 1], cell_to_v[ex, ey, ez], cell_to_v[ex, ey - 1, ez], flip, mids)
+
+        mask_y = (field[1:-1, :-1, 1:-1] >= 0) != (field[1:-1, 1:, 1:-1] >= 0)
+        ex, ey, ez = np.where(mask_y); ex += 1; ez += 1
+        flip = field[ex, ey, ez] < 0
+        mids = np.where(flip, m_pad[ex, ey + 1, ez], m_pad[ex, ey, ez])
+        emit_quads(cell_to_v[ex - 1, ey, ez - 1], cell_to_v[ex - 1, ey, ez], cell_to_v[ex, ey, ez], cell_to_v[ex, ey, ez - 1], flip, mids)
+
+        mask_z = (field[1:-1, 1:-1, :-1] >= 0) != (field[1:-1, 1:-1, 1:] >= 0)
+        ex, ey, ez = np.where(mask_z); ex += 1; ey += 1
+        flip = field[ex, ey, ez] < 0
+        mids = np.where(flip, m_pad[ex, ey, ez + 1], m_pad[ex, ey, ez])
+        emit_quads(cell_to_v[ex - 1, ey - 1, ez], cell_to_v[ex, ey - 1, ez], cell_to_v[ex, ey, ez], cell_to_v[ex - 1, ey, ez], flip, mids)
+
+        faces = np.array(tris, dtype=np.int32)
+        mat_ids = np.array(tri_mats, dtype=np.int32)
+
+        # Light Taubin volume-preserving polish
+        if polish_iters > 0 and len(faces) > 0:
+            edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+            edges_u = np.unique(np.sort(edges, axis=1), axis=0)
+            u, w = edges_u[:, 0], edges_u[:, 1]
+            deg = np.bincount(np.concatenate([u, w]), minlength=len(verts)).astype(np.float64)
+            for _ in range(polish_iters):
+                for factor in (0.45, -0.47):
+                    nsum = np.zeros_like(verts)
+                    np.add.at(nsum, u, verts[w])
+                    np.add.at(nsum, w, verts[u])
+                    avg = nsum / np.maximum(deg[:, None], 1.0)
+                    verts = verts + factor * (avg - verts)
+
+        # Center at origin & normalize height = 2.0 Blender units
+        vmin, vmax = verts.min(axis=0), verts.max(axis=0)
+        verts -= 0.5 * (vmin + vmax)
+        z_span = max(vmax[2] - vmin[2], 1e-6)
+        verts *= (2.0 / z_span)
+
+        # Exact pixel-projected UVs mapped onto object's reference image bbox
+        vmin2, vmax2 = verts.min(axis=0), verts.max(axis=0)
+        u_rel = np.clip((verts[:, 0] - vmin2[0]) / max(vmax2[0] - vmin2[0], 1e-6), 0.0, 1.0)
+        v_rel = np.clip((verts[:, 2] - vmin2[2]) / max(vmax2[2] - vmin2[2], 1e-6), 0.0, 1.0)
+        bx, by, bw, bh = self.bbox_norm["x"], self.bbox_norm["y"], self.bbox_norm["w"], self.bbox_norm["h"]
+        u_uv = bx + u_rel * bw
+        v_uv = 1.0 - (by + (1.0 - v_rel) * bh)
+        uvs = np.stack([u_uv, v_uv], axis=-1).astype(np.float32)
+
+        return verts.astype(np.float32), faces, uvs, mat_ids
+
+    def save_smooth_surface_npz(self, out_path, blur_sigma=1.15, polish_iters=8):
+        verts, faces, uvs, mat_ids = self.to_smooth_surface_mesh(blur_sigma=blur_sigma, polish_iters=polish_iters)
+        np.savez_compressed(str(out_path), verts=verts, faces=faces, uvs=uvs, mat_ids=mat_ids)
+        print(f"Saved smooth voxel surface: {len(verts)} verts, {len(faces)} tris -> {out_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build smooth Surface Nets mesh from image voxels.")
+    parser.add_argument("--mask", required=True)
+    parser.add_argument("--height", default=None)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--res", type=int, default=96)
+    parser.add_argument("--depth-scale", type=float, default=0.55)
+    parser.add_argument("--mode", choices=["ellipsoid", "revolve", "extrude_bevel"], default="ellipsoid")
+    parser.add_argument("--blur-sigma", type=float, default=1.15)
+    parser.add_argument("--polish-iters", type=int, default=8)
+    args = parser.parse_args()
+
+    vg = VoxelGrid.from_image_relief(
+        mask_path=args.mask,
+        height_path=args.height,
+        res=args.res,
+        depth_scale=args.depth_scale,
+        mode=args.mode,
+    )
+    vg.save_smooth_surface_npz(args.out, blur_sigma=args.blur_sigma, polish_iters=args.polish_iters)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### Script 4: `scripts/audit_and_render.py`
 
 ```python
 #!/usr/bin/env python3
@@ -553,7 +1151,7 @@ if __name__ == "__main__":
 Image3D Blender Auditor & Multi-View Renderer
 Runs inside Blender (`blender --background --python audit_and_render.py -- ...`).
 1. Executes build_model.py.
-2. Audits all mesh objects for strict 100% quad topology, manifoldness, and UVs.
+2. Audits evaluated meshes for manifoldness, zero n-gons, zero loose verts, and UVs.
 3. Renders matched camera preview + silhouette mask + 4-view orthographic sheet.
 4. Optionally exports .glb, .blend, and .obj/.mtl files.
 """
@@ -646,15 +1244,13 @@ def audit_meshes() -> dict:
         bm.free()
         eval_obj.to_mesh_clear()
 
-    quad_ratio = round(quads / max(total_faces, 1), 6)
     return {
         "total_verts": total_verts,
         "total_faces": total_faces,
         "tris": tris,
         "quads": quads,
         "ngons": ngons,
-        "quad_ratio": quad_ratio,
-        "is_all_quad": (tris == 0 and ngons == 0 and total_faces > 0),
+        "is_clean_manifold": (ngons == 0 and non_manifold_edges == 0 and loose_verts == 0 and total_faces > 0),
         "non_manifold_edges": non_manifold_edges,
         "loose_verts": loose_verts,
         "uv_missing_objects": uv_missing_objects,
@@ -774,9 +1370,10 @@ def main():
         render_ortho_sheet(scene, out_dir)
 
     print(json.dumps({
-        "is_all_quad": audit["is_all_quad"],
-        "quads": audit["quads"],
+        "is_clean_manifold": audit["is_clean_manifold"],
+        "total_faces": audit["total_faces"],
         "tris": audit["tris"],
+        "quads": audit["quads"],
         "ngons": audit["ngons"],
         "non_manifold_edges": audit["non_manifold_edges"],
     }, indent=2))
@@ -786,7 +1383,7 @@ if __name__ == "__main__":
     main()
 ```
 
-### Script 4: `scripts/compare_render.py`
+### Script 5: `scripts/compare_render.py`
 
 ```python
 #!/usr/bin/env python3
